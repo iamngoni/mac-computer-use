@@ -35,7 +35,14 @@ FIXTURE_SOURCE = r"""
 import AppKit
 
 let app = NSApplication.shared
+if CommandLine.arguments.contains("background-only") {
+    app.setActivationPolicy(.prohibited)
+    app.run()
+}
 app.setActivationPolicy(.regular)
+if CommandLine.arguments.contains("no-window") {
+    app.run()
+}
 let windowStyle: NSWindow.StyleMask = CommandLine.arguments.contains("fixed-size-window")
     ? [.titled, .closable]
     : [.titled, .closable, .resizable]
@@ -1717,6 +1724,57 @@ class LiveAppResolutionTests(unittest.TestCase):
         self.assertNotEqual(first_pid, second_pid)
         self.assertEqual([second_pid], self.listed_fixture_pids())
         self.assert_fixture_state_available(second_pid)
+
+    def replace_bundle_executable_like_an_update(self) -> None:
+        """Clone the running app the way Chrome does, then update it on disk.
+
+        The clone's hard link becomes the running process's only path.
+        """
+        clone = self.temp_dir / f"clone/{FIXTURE_NAME}.app.bundle"
+        cloned_executable = clone / f"Contents/MacOS/{FIXTURE_NAME}"
+        cloned_executable.parent.mkdir(parents=True)
+        shutil.copy(self.bundle / "Contents/Info.plist", clone / "Contents/Info.plist")
+        os.link(self.executable, cloned_executable)
+        updated = self.temp_dir / "updated"
+        shutil.copy2(self.executable, updated)
+        os.replace(updated, self.executable)
+
+    def test_app_updated_while_running_stays_listed(self) -> None:
+        pid = self.launch_fixture("no-window")
+        self.assertEqual([pid], self.listed_fixture_pids())
+        self.replace_bundle_executable_like_an_update()
+        for _ in range(3):
+            self.assertEqual([pid], self.listed_fixture_pids())
+
+    def test_directly_started_app_updated_while_running_stays_listed(self) -> None:
+        # Started from its executable, so AppKit reports no launch date.
+        process = subprocess.Popen([str(self.executable), "no-window"])
+        try:
+            deadline = time.monotonic() + 5
+            while self.fixture_bundle_id not in text_content(self.client.call_tool("list_apps")):
+                self.assertLess(time.monotonic(), deadline, "fixture never appeared")
+                time.sleep(0.05)
+            self.replace_bundle_executable_like_an_update()
+            for _ in range(3):
+                self.assertEqual([process.pid], self.listed_fixture_pids())
+        finally:
+            process.kill()
+            process.wait()
+
+    def test_background_only_app_is_explained(self) -> None:
+        pid = self.launch_fixture("background-only")
+        deadline = time.monotonic() + 5
+        while True:
+            listing = text_content(self.client.call_tool("list_apps"))
+            if "Not controllable:" in listing and f"pid={pid}" in listing:
+                break
+            self.assertLess(time.monotonic(), deadline, listing)
+            time.sleep(0.05)
+        self.assertNotIn(f"[{self.fixture_bundle_id}]", listing)
+
+        result = self.client.call_tool("get_app_state", {"app": self.fixture_bundle_id})
+        self.assertTrue(result.get("isError"))
+        self.assertIn("only in the background", text_content(result))
 
 
 if __name__ == "__main__":

@@ -33,13 +33,63 @@ func liveExecutablePath(for pid: pid_t) -> String? {
         .standardizedFileURL.path
 }
 
+/// When the kernel started this process.
+func processStartDate(_ pid: pid_t) -> Date? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+    return Date(timeIntervalSince1970: Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000)
+}
+
+/// The bundle identifier of the app bundle that contains an executable
+/// (`<bundle>/Contents/MacOS/<executable>`), read from disk.
+func bundleIdentifier(containingExecutable path: String) -> String? {
+    let infoURL = URL(fileURLWithPath: path)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("Info.plist")
+    guard let data = try? Data(contentsOf: infoURL),
+          let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+    else { return nil }
+    return info["CFBundleIdentifier"] as? String
+}
+
+/// Whether a process is still the app AppKit reported for its PID, rather than
+/// a new process that reused the PID.
+///
+/// A different path alone does not mean a different app. Chrome keeps hard-linked
+/// clones of its bundle, and the kernel may report a clone's path. After an update
+/// replaces the app on disk, a clone is the only path the running process has left.
+func isSameApplicationProcess(
+    reportedPath: String,
+    livePath: String,
+    launchDate: Date?,
+    processStart: Date?,
+    reportedBundleID: String?,
+    liveBundleID: () -> String?
+) -> Bool {
+    if reportedPath == livePath { return true }
+    if let launchDate, let processStart {
+        return abs(launchDate.timeIntervalSince(processStart)) < 1
+    }
+    // Apps started straight from their executable have no launch date.
+    guard let reportedBundleID, let live = liveBundleID() else { return false }
+    return reportedBundleID == live
+}
+
 func applicationMatchesLiveProcess(_ app: NSRunningApplication) -> Bool {
     let pid = app.processIdentifier
     guard processIsAlive(pid),
           let reportedURL = app.executableURL,
           let livePath = liveExecutablePath(for: pid) else { return false }
-    let reportedPath = reportedURL.resolvingSymlinksInPath().standardizedFileURL.path
-    return reportedPath == livePath
+    return isSameApplicationProcess(
+        reportedPath: reportedURL.resolvingSymlinksInPath().standardizedFileURL.path,
+        livePath: livePath,
+        launchDate: app.launchDate,
+        processStart: processStartDate(pid),
+        reportedBundleID: app.bundleIdentifier,
+        liveBundleID: { bundleIdentifier(containingExecutable: livePath) }
+    )
 }
 
 func currentWindowOwnerPIDs() -> Set<pid_t> {
@@ -109,7 +159,57 @@ func resolveApp(_ spec: String) -> NSRunningApplication? {
 }
 
 func applicationTargetError(_ spec: String) -> String {
-    "Application target '\(spec)' did not uniquely identify one live app. Use an exact bundle identifier from list_apps."
+    let base = "Application target '\(spec)' did not uniquely identify one live app."
+    let matches = matchingApps(for: spec)
+    if matches.count > 1 {
+        let pids = matches.map { "\($0.bundleIdentifier ?? "?") pid=\($0.processIdentifier)" }
+        return "\(base) It matches \(matches.count): \(pids.joined(separator: ", ")). Use an exact bundle identifier from list_apps."
+    }
+    if let hidden = backgroundApplication(matching: spec) {
+        return "\(base) \(backgroundOnlyExplanation(hidden))"
+    }
+    return "\(base) Use an exact bundle identifier from list_apps."
+}
+
+/// A live process that matches exactly but runs without a Dock icon, such as headless Chrome.
+func backgroundApplication(matching spec: String) -> NSRunningApplication? {
+    let spec = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !spec.isEmpty else { return nil }
+    return NSWorkspace.shared.runningApplications.first { app in
+        app.activationPolicy != .regular
+            && [app.bundleIdentifier, app.localizedName, app.bundleURL?.path]
+                .contains { $0?.caseInsensitiveCompare(spec) == .orderedSame }
+            && applicationMatchesLiveProcess(app)
+    }
+}
+
+func backgroundOnlyExplanation(_ app: NSRunningApplication) -> String {
+    "\(app.localizedName ?? "It") is running (pid=\(app.processIdentifier)), but only in the background "
+        + "with no Dock icon, so it can't be controlled. No Mac Computer Use setting blocks it: "
+        + "it has to be opened normally."
+}
+
+/// Whether an app's Info.plist says it normally has a Dock icon.
+func isDockApplication(info: [String: Any]) -> Bool {
+    func isOn(_ key: String) -> Bool {
+        if let flag = info[key] as? Bool { return flag }
+        return ["1", "yes", "true"].contains((info[key] as? String)?.lowercased() ?? "")
+    }
+    return !isOn("LSUIElement") && !isOn("LSBackgroundOnly")
+}
+
+/// Dock apps that are running only in the background and have no listed copy.
+/// Menu bar helpers and system agents never have a Dock icon, so they are left out.
+func hiddenDockApplications(besides listed: [NSRunningApplication]) -> [NSRunningApplication] {
+    let listedIDs = Set(listed.compactMap(\.bundleIdentifier))
+    return NSWorkspace.shared.runningApplications.filter { app in
+        guard app.activationPolicy != .regular,
+              let id = app.bundleIdentifier, !listedIDs.contains(id),
+              let url = app.bundleURL, url.pathExtension == "app",
+              !url.path.hasPrefix("/System/"),
+              let info = Bundle(url: url)?.infoDictionary else { return false }
+        return isDockApplication(info: info) && applicationMatchesLiveProcess(app)
+    }
 }
 
 // Bring an app to the front before synthesizing input, so keystrokes/clicks land in
