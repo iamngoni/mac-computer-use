@@ -11,8 +11,11 @@ import Darwin
 func ensureTrusted() -> Bool { AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) }
 
 func toolListApps() -> [String: Any] {
-    let apps = runningApps().map { "- \($0.localizedName ?? "?")  [\($0.bundleIdentifier ?? "")] pid=\($0.processIdentifier)\($0.isActive ? " (active)" : "")" }
-    return toolText("Running apps:\n" + apps.joined(separator: "\n"))
+    let running = runningApps()
+    let apps = running.map { "- \($0.localizedName ?? "?")  [\($0.bundleIdentifier ?? "")] pid=\($0.processIdentifier)\($0.isActive ? " (active)" : "")" }
+    let hidden = hiddenDockApplications(besides: running).map { "- \(backgroundOnlyExplanation($0))" }
+    let hiddenSection = hidden.isEmpty ? "" : "\n\nNot controllable:\n" + hidden.joined(separator: "\n")
+    return toolText("Running apps:\n" + apps.joined(separator: "\n") + hiddenSection)
 }
 
 func unavailableSnapshotNote(screenRecordingGranted: Bool) -> String {
